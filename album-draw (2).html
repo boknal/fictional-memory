@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Draw a square</title>
+<style>
+  html, body { margin:0; height:100%; background:#000; overflow:hidden; color:#fff;
+    font-family:-apple-system,'Segoe UI','Apple SD Gothic Neo','Malgun Gothic',system-ui,sans-serif; }
+  video, canvas { position:fixed; inset:0; width:100vw; height:100vh; height:100dvh; object-fit:cover; }
+  video { transform:scaleX(-1); }
+  #cap { position:fixed; top:max(18px, env(safe-area-inset-top)); left:0; right:0; text-align:center;
+    font-size:13px; letter-spacing:.05em; opacity:.85; text-shadow:0 1px 8px rgba(0,0,0,.7); }
+  #res { position:fixed; opacity:0; pointer-events:none; transition:opacity .4s; }
+  #res.on { opacity:1; pointer-events:auto; }
+  #art { display:block; width:100%; aspect-ratio:1; object-fit:cover; border-radius:6px; box-shadow:0 14px 40px rgba(0,0,0,.6); background:#222; }
+  #meta { margin-top:10px; text-shadow:0 1px 8px rgba(0,0,0,.8); }
+  #t { font-size:16px; font-weight:600; }
+  #a { font-size:13px; opacity:.75; margin-top:2px; }
+  #acts { margin-top:8px; display:flex; gap:18px; font-size:13px; }
+  #acts a, #acts button { color:#fff; background:none; border:0; padding:0; font:inherit; cursor:pointer;
+    text-decoration:underline; text-underline-offset:3px; }
+  #acts a:focus-visible, #acts button:focus-visible { outline:2px solid #fff; outline-offset:3px; }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted></video>
+<canvas id="ov" width="640" height="480"></canvas>
+<div id="cap" role="status">카메라를 켜는 중…</div>
+<div id="res">
+  <img id="art" alt="앨범 커버">
+  <div id="meta"><div id="t"></div><div id="a"></div>
+    <div id="acts"><a id="yt" target="_blank" rel="noopener">듣기</a><button id="close">닫기</button></div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+// [제목, 가수, 대체 커버 색 2개, (선택) 검색어]
+const SONGS = [
+  ['밤편지','아이유',['#0b1030','#7b8cde']],['좋은 날','아이유',['#ff9ac1','#7fd6ff']],
+  ['봄날','BTS',['#16213e','#bcd4f0']],['사건의 지평선','윤하',['#12082b','#ffb36b']],
+  ['Hype Boy','NewJeans',['#ff6fb5','#7ee8fa']],['Blinding Lights','The Weeknd',['#1a0b2e','#ff2a6d']],
+  ['Levitating','Dua Lipa',['#2b1055','#ff61d2']],['Viva La Vida','Coldplay',['#3b0d11','#f2b33d']],
+  ['Yesterday','The Beatles',['#2c2c2c','#c9b79c']],['Bohemian Rhapsody','Queen',['#0d0d0d','#c1121f']],
+  ['Take Five','Dave Brubeck',['#1b3a4b','#e9c46a']],['Clair de Lune','Debussy',['#050a24','#8fb3e8']],
+  ['Fly Me to the Moon','Frank Sinatra',['#1d2b53','#ff77a8']],
+  ['인생의 회전목마','Joe Hisaishi',['#355c7d','#f8b195'],'Joe Hisaishi Merry-Go-Round of Life'],
+  ['Shape of You','Ed Sheeran',['#ff7a00','#2ec4b6']],['Lose Yourself','Eminem',['#111','#e63946']],
+  ['눈의 꽃','박효신',['#0f2027','#a9c9dd']],['거리에서','성시경',['#1f1d36','#e9a6a6']]
+];
+const $ = id => document.getElementById(id);
+const video = $('video'), cv = $('ov'), ctx = cv.getContext('2d'), res = $('res');
+let pts = [], drawing = false, lastPt = 0, lastSong = -1, cur = null;
+
+const cap = t => { $('cap').textContent = t; };
+const HINT = '검지 하나만 펴고 허공에 네모를 그려 보세요';
+
+function fallbackArt(c) {
+  const k = document.createElement('canvas'); k.width = k.height = 400;
+  const g = k.getContext('2d'), gr = g.createLinearGradient(0, 0, 400, 400);
+  gr.addColorStop(0, c[0]); gr.addColorStop(1, c[1]); g.fillStyle = gr; g.fillRect(0, 0, 400, 400);
+  g.fillStyle = 'rgba(255,255,255,.16)'; g.beginPath(); g.arc(280, 130, 90, 0, 7); g.fill();
+  return k.toDataURL();
+}
+
+// Apple iTunes Search API(JSONP)에서 공식 앨범 커버를 가져온다. 실패하면 대체 커버를 그대로 쓴다.
+function fetchArt(s) {
+  const term = s[3] || (s[1] + ' ' + s[0]);
+  return new Promise(ok => {
+    const cb = 'itunes' + Date.now(), sc = document.createElement('script');
+    const done = v => { delete window[cb]; sc.remove(); ok(v); };
+    window[cb] = d => {
+      const r = d.results && d.results[0];
+      done(r && r.artworkUrl100 ? r.artworkUrl100.replace('100x100', '600x600') : null);
+    };
+    sc.onerror = () => done(null); setTimeout(() => done(null), 8000);
+    sc.src = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=1&country=KR&callback=${cb}`;
+    document.head.appendChild(sc);
+  });
+}
+
+// 캔버스(영상) 좌표 → 화면 좌표 (object-fit: cover 보정)
+function toScreen(x, y) {
+  const vw = innerWidth, vh = innerHeight, s = Math.max(vw / cv.width, vh / cv.height);
+  return { x: (vw - cv.width * s) / 2 + x * s, y: (vh - cv.height * s) / 2 + y * s, s };
+}
+
+function showSong(rc) {
+  let i; do { i = Math.floor(Math.random() * SONGS.length); } while (i === lastSong);
+  lastSong = i; const s = SONGS[i]; cur = s;
+  $('art').src = fallbackArt(s[2]);
+  $('t').textContent = s[0]; $('a').textContent = s[1];
+  $('yt').href = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(s[1] + ' ' + s[0]);
+  const p = toScreen(rc.x0 + rc.w / 2, rc.y0 + rc.h / 2);
+  const side = Math.max(150, Math.min(Math.min(rc.w, rc.h) * p.s, Math.min(innerWidth, innerHeight) * .6));
+  res.style.width = side + 'px';
+  res.style.left = Math.max(12, Math.min(p.x - side / 2, innerWidth - side - 12)) + 'px';
+  res.style.top = Math.max(12, Math.min(p.y - side / 2 - 20, innerHeight - side - 110)) + 'px';
+  res.classList.add('on');
+  fetchArt(s).then(u => { if (u && cur === s) $('art').src = u; });
+}
+$('close').onclick = () => { res.classList.remove('on'); cur = null; cap(HINT); };
+
+// 네모 판별: 충분히 크고, 시작·끝이 가깝고, 점들이 사각형 테두리를 따라가며 네 변을 모두 지나갔는지
+function isRect(p) {
+  if (p.length < 15) return null;
+  const xs = p.map(a => a.x), ys = p.map(a => a.y);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const w = x1 - x0, h = y1 - y0, m = Math.min(w, h);
+  if (w < cv.width * .15 || h < cv.height * .12) return null;
+  if (Math.hypot(p[0].x - p.at(-1).x, p[0].y - p.at(-1).y) > Math.max(w, h) * .5) return null;
+  let sum = 0; const side = [0, 0, 0, 0];
+  for (const a of p) {
+    const d = [a.x - x0, x1 - a.x, a.y - y0, y1 - a.y];
+    sum += Math.min(...d); d.forEach((v, i) => { if (v < m * .2) side[i]++; });
+  }
+  // 네 모서리 근처를 모두 지나가야 함 (동그라미는 모서리를 비켜 간다)
+  const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  const cornersOk = corners.every(([cx, cy]) => p.some(a => Math.hypot(a.x - cx, a.y - cy) < m * .16));
+  return sum / p.length < m * .16 && side.every(n => n >= 3) && cornersOk ? { x0, y0, w, h } : null;
+}
+
+function onResults(r) {
+  const W = cv.width, H = cv.height, now = performance.now();
+  ctx.clearRect(0, 0, W, H);
+  const lm = r.multiHandLandmarks && r.multiHandLandmarks[0];
+  let pointing = false;
+  if (lm) {
+    const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const open = (t, p) => d(lm[t], lm[0]) > d(lm[p], lm[0]) * 1.08;
+    pointing = open(8, 6) && !open(12, 10) && !open(16, 14) && !open(20, 18);
+  }
+  if (pointing) {
+    const x = (1 - lm[8].x) * W, y = lm[8].y * H, l = pts[pts.length - 1];
+    if (!l || Math.hypot(x - l.x, y - l.y) > 4) pts.push({ x, y });
+    lastPt = now; drawing = true; cap('그리는 중… 시작점 근처에서 손가락을 접으세요');
+  } else if (drawing && now - lastPt > 500) {
+    drawing = false;
+    const rc = isRect(pts);
+    if (rc) { showSong(rc); cap(''); }
+    else cap(pts.length > 10 ? '네모로 보이지 않아요. 조금 더 크게 다시 그려 보세요' : HINT);
+    pts = [];
+  } else if (!drawing && !cur) cap(lm ? HINT : '손을 보여 주세요');
+  if (pts.length > 1) {
+    ctx.lineWidth = 3; ctx.lineCap = ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(255,255,255,.9)';
+    ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); for (const p of pts) ctx.lineTo(p.x, p.y); ctx.stroke();
+  }
+  if (pointing) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc((1 - lm[8].x) * W, lm[8].y * H, 6, 0, 7); ctx.fill(); }
+}
+
+async function start() {
+  const hands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}` });
+  hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+  hands.onResults(onResults);
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    await video.play();
+    cv.width = video.videoWidth || 640; cv.height = video.videoHeight || 480;
+  } catch (e) { cap('카메라를 사용할 수 없어요. 권한을 허용해 주세요.'); return; }
+  cap(HINT);
+  (async function loop() {
+    if (video.readyState >= 2) await hands.send({ image: video });
+    requestAnimationFrame(loop);
+  })();
+}
+start();
+</script>
+</body>
+</html>
